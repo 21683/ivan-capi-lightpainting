@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#101522">
+  <meta name="description" content="Iván Capi lighpainting - Fotografía creativa de luz">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Iván Capi">
+  <title>Iván Capi lighpainting</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main id="app">
+    <video id="camera" autoplay playsinline muted></video>
+    <canvas id="lightCanvas"></canvas>
+
+    <header class="top-bar">
+      <div class="app-name">
+        <span class="red-dot"></span>
+        Iván Capi lighpainting
+      </div>
+      <div id="recordingStatus" class="status">PREPARADO</div>
+    </header>
+
+    <div id="message" class="message">Pulsa cámara para comenzar</div>
+
+    <section class="controls">
+      <div class="zoom-control">
+        <label for="zoom">ZOOM</label>
+        <input id="zoom" type="range" min="1" max="5" step="0.1" value="1">
+      </div>
+
+      <div class="main-buttons">
+        <button id="galleryButton" class="control-button" type="button">
+          <span>▧</span><small>Galería</small>
+        </button>
+        <button id="cameraButton" class="record-button" type="button">
+          <span>●</span><small>Cámara</small>
+        </button>
+        <button id="recordButton" class="control-button" type="button">
+          <span>▶</span><small>Grabar</small>
+        </button>
+        <button id="stopButton" class="control-button" type="button" disabled>
+          <span>■</span><small>Parar</small>
+        </button>
+        <button id="settingsButton" class="control-button" type="button">
+          <span>⚙</span><small>FN</small>
+        </button>
+      </div>
+    </section>
+
+    <section id="settingsPanel" class="settings-panel hidden" aria-hidden="true">
+      <h2>Configuración FN</h2>
+
+      <label for="trailMode">Modo de estela</label>
+      <select id="trailMode">
+        <option value="continuous">Línea continua</option>
+        <option value="natural">Estela natural</option>
+      </select>
+
+      <label for="captureMode">Captura de luz</label>
+      <select id="captureMode">
+        <option value="source">Solo fuente luminosa</option>
+        <option value="environment">Fuente y luz proyectada</option>
+      </select>
+
+      <label for="sensitivity">Sensibilidad de luz</label>
+      <input id="sensitivity" type="range" min="10" max="250" value="90">
+
+      <label for="timer">Temporizador</label>
+      <select id="timer">
+        <option value="0">Sin temporizador</option>
+        <option value="3">3 segundos</option>
+        <option value="5">5 segundos</option>
+        <option value="10">10 segundos</option>
+      </select>
+
+      <button id="closeSettings" type="button">Cerrar</button>
+    </section>
+
+    <input id="galleryInput" type="file" accept="image/*,video/*" multiple hidden>
+  </main>
+
+  <script src="./app.js"></script>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./service-worker.js").catch(error => {
+          console.error("Error al registrar PWA:", error);
+        });
+      });
+    }
+  </script>
+</body>
+</html>

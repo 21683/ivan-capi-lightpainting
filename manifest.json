@@ -1,0 +1,33 @@
+
+{
+  "id": "./",
+  "name": "Iván Capi lighpainting",
+  "short_name": "Iván Capi",
+  "description": "Fotografía creativa de luz y movimiento",
+  "lang": "es",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#080d18",
+  "theme_color": "#101522",
+  "categories": [
+    "photography",
+    "entertainment",
+    "utilities"
+  ],
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
