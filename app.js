@@ -1,51 +1,41 @@
-/* =========================================================
-   IVAN CAPI LIGHTPAINTING
-   Captura temporal de muestras luminosas RGB
-========================================================= */
-
 "use strict";
+
+/* =========================================
+   IVÁN CAPI LIGHTPAINTING
+   APP.JS — RECONSTRUCCIÓN COMPLETA
+========================================= */
+
+/* ELEMENTOS DE LA INTERFAZ */
 
 const video = document.getElementById("camera");
 const canvas = document.getElementById("lightCanvas");
-const ctx = canvas.getContext("2d", { willReadFrequently: true });
+const ctx = canvas.getContext("2d", {
+  willReadFrequently: true
+});
+
+const message = document.getElementById("message");
+const recordingStatus = document.getElementById("recordingStatus");
 
 const cameraButton = document.getElementById("cameraButton");
-const oldRecordButton = document.getElementById("recordButton");
+const recordButton = document.getElementById("recordButton");
 const stopButton = document.getElementById("stopButton");
 const galleryButton = document.getElementById("galleryButton");
-const settingsButton = document.getElementById("settingsButton");
-const closeSettings = document.getElementById("closeSettings");
+const galleryInput = document.getElementById("galleryInput");
 
+const settingsButton = document.getElementById("settingsButton");
 const settingsPanel = document.getElementById("settingsPanel");
-const recordingStatus = document.getElementById("recordingStatus");
-const message = document.getElementById("message");
+const closeSettings = document.getElementById("closeSettings");
 
 const zoomControl = document.getElementById("zoom");
 const sensitivityControl = document.getElementById("sensitivity");
-const trailMode = document.getElementById("trailMode");
 const timerControl = document.getElementById("timer");
-const galleryInput = document.getElementById("galleryInput");
+const trailMode = document.getElementById("trailMode");
+const captureMode = document.getElementById("captureMode");
 
-let cameraStream = null;
-let recorder = null;
-let recordedChunks = [];
-let recordingCanvasStream = null;
-
-let isRecording = false;
-let isStarting = false;
-let animationId = null;
-let firstFrame = null;
-let zoomCapability = null;
-let lastAnalysisTime = 0;
-
-let pendingVideoBlob = null;
-let pendingPhotoBlob = null;
+/* LIENZOS INTERNOS */
 
 const trailCanvas = document.createElement("canvas");
 const trailCtx = trailCanvas.getContext("2d");
-
-const recordingCanvas = document.createElement("canvas");
-const recordingCtx = recordingCanvas.getContext("2d");
 
 const workCanvas = document.createElement("canvas");
 const workCtx = workCanvas.getContext("2d", {
@@ -58,222 +48,114 @@ const previousCtx = previousCanvas.getContext("2d", {
 });
 
 const sampleCanvas = document.createElement("canvas");
-const sampleCtx = sampleCanvas.getContext("2d", {
-  willReadFrequently: true
-});
+const sampleCtx = sampleCanvas.getContext("2d");
 
-const ANALYSIS_WIDTH = 360;
-let ANALYSIS_HEIGHT = 270;
+/* DIMENSIONES DEL ANÁLISIS */
 
-let traceSpeed = 75;
+const ANALYSIS_WIDTH = 640;
+let ANALYSIS_HEIGHT = 360;
+
+/* ESTADO DE LA APLICACIÓN */
+
+let cameraStream = null;
+let mediaRecorder = null;
+let recordedChunks = [];
+let recordingBlob = null;
+
+let isCameraReady = false;
+let isRecording = false;
+let isProcessing = false;
+
+let firstFrame = null;
+let finalPhotoCanvas = null;
+
+let previousFrameReady = false;
+let lastAnalysisTime = 0;
+
+let recordingStartTime = 0;
+let recordingTimer = null;
+let animationFrameId = null;
+
+let currentCameraTrack = null;
+
+/* CONFIGURACIÓN DEL ANÁLISIS */
 
 const MIN_ANALYSIS_INTERVAL = 30;
 const MAX_ANALYSIS_INTERVAL = 55;
 
-function showMessage(message) {
-  const statusElement =
-    document.getElementById("status") ||
-    document.getElementById("cameraStatus") ||
-    document.querySelector("[data-status]");
+let analysisInterval = 40;
 
-  if (statusElement) {
-    statusElement.textContent = message;
+/* =========================================
+   FIN DE LA PARTE 1
+========================================= */
+
+/* =========================================
+   MENSAJES Y ESTADO
+========================================= */
+
+function showMessage(text) {
+  if (message) {
+    message.textContent = text;
   }
 }
 
-function setMainButton(text, enabled = true) {
-  const button =
-    document.getElementById("mainButton") ||
-    document.getElementById("startButton") ||
-    document.querySelector("[data-main-button]");
+function setStatus(text) {
+  if (recordingStatus) {
+    recordingStatus.textContent = text;
+  }
+}
 
-  if (!button) return;
+function updateButtons() {
+  if (recordButton) {
+    recordButton.disabled = !isCameraReady || isRecording;
+  }
 
-  button.textContent = text;
-  button.disabled = !enabled;
+  if (stopButton) {
+    stopButton.disabled = !isRecording;
+  }
 }
 
 function getAnalysisInterval() {
-  const speed = Number(traceSpeed.value) || 50;
+  const sensitivity = Number(sensitivityControl.value) || 90;
 
-  return Math.max(
+  analysisInterval = Math.max(
     MIN_ANALYSIS_INTERVAL,
-    Math.min(MAX_ANALYSIS_INTERVAL, speed)
+    Math.min(
+      MAX_ANALYSIS_INTERVAL,
+      55 - sensitivity * 0.06
+    )
   );
+
+  return analysisInterval;
 }
 
-function createTraceSpeedControl() {
-  if (!traceSpeed) return;
-
-  traceSpeed.addEventListener("input", () => {
-    const value = Number(traceSpeed.value) || 50;
-
-    const output =
-      document.getElementById("traceSpeedValue") ||
-      document.querySelector("[data-trace-speed-value]");
-
-    if (output) {
-      output.textContent = `${value}`;
-    }
-  });
-}
-
-function createClearButton() {
-  const button =
-    document.getElementById("clearButton") ||
-    document.getElementById("clearTrails");
-
-  if (!button) return;
-
-  button.addEventListener("click", () => {
-    clearTrails();
-    showMessage("Trazas luminosas borradas");
-  });
-}
-
-function addSliderReadout(slider, output) {
-  if (!slider || !output) return;
-
-  const update = () => {
-    output.textContent = slider.value;
-  };
-
-  slider.addEventListener("input", update);
-  update();
-}
-
-function installSaveStyles() {
-  if (document.getElementById("lightSaveStyles")) return;
-
-  const style = document.createElement("style");
-  style.id = "lightSaveStyles";
-
-  style.textContent = `
-    .light-save-overlay {
-      position: fixed;
-      inset: 0;
-      z-index: 9999;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-      background: rgba(0, 0, 0, 0.82);
-    }
-
-    .light-save-dialog {
-      width: 100%;
-      max-width: 380px;
-      padding: 24px;
-      border-radius: 16px;
-      background: #202020;
-      color: white;
-      text-align: center;
-      font-family: sans-serif;
-    }
-
-    .light-save-dialog h2 {
-      margin-top: 0;
-    }
-
-    .light-save-dialog button {
-      width: 100%;
-      margin-top: 12px;
-      padding: 13px;
-      border: 0;
-      border-radius: 9px;
-      font-size: 16px;
-      cursor: pointer;
-    }
-
-    .light-save-dialog .primary {
-      background: #f2f2f2;
-      color: #111;
-    }
-
-    .light-save-dialog .secondary {
-      background: #444;
-      color: white;
-    }
-  `;
-
-  document.head.appendChild(style);
-}
-
-function createSaveDialog() {
-  installSaveStyles();
-
-  const overlay = document.createElement("div");
-  overlay.className = "light-save-overlay";
-
-  const dialog = document.createElement("div");
-  dialog.className = "light-save-dialog";
-
-  const title = document.createElement("h2");
-  title.textContent = "Fotografía preparada";
-
-  const message = document.createElement("p");
-  message.textContent = "¿Qué quieres hacer con la imagen?";
-
-  const downloadButton = document.createElement("button");
-  downloadButton.className = "primary";
-  downloadButton.textContent = "Guardar fotografía";
-
-  const closeButton = document.createElement("button");
-  closeButton.className = "secondary";
-  closeButton.textContent = "Cerrar";
-
-  dialog.appendChild(title);
-  dialog.appendChild(message);
-  dialog.appendChild(downloadButton);
-  dialog.appendChild(closeButton);
-  overlay.appendChild(dialog);
-
-  closeButton.addEventListener("click", () => {
-    overlay.remove();
-  });
-
-  downloadButton.addEventListener("click", () => {
-    if (finalPhotoCanvas) {
-      const link = document.createElement("a");
-      link.download = `lightpainting-${Date.now()}.png`;
-      link.href = finalPhotoCanvas.toDataURL("image/png");
-      link.click();
-    }
-
-    overlay.remove();
-  });
-
-  document.body.appendChild(overlay);
-}
+/* =========================================
+   DIMENSIONES DE LOS LIENZOS
+========================================= */
 
 function updateAnalysisSize() {
-  const width = video.videoWidth || 640;
-  const height = video.videoHeight || 480;
+  const width = video.videoWidth || 1280;
+  const height = video.videoHeight || 720;
 
   ANALYSIS_HEIGHT = Math.max(
     1,
     Math.round(ANALYSIS_WIDTH * height / width)
   );
 
-  for (const target of [
-    workCanvas,
-    previousCanvas,
-    sampleCanvas
-  ]) {
-    target.width = ANALYSIS_WIDTH;
-    target.height = ANALYSIS_HEIGHT;
-  }
+  workCanvas.width = ANALYSIS_WIDTH;
+  workCanvas.height = ANALYSIS_HEIGHT;
 
-  trailCanvas.width = canvas.width;
-  trailCanvas.height = canvas.height;
+  previousCanvas.width = ANALYSIS_WIDTH;
+  previousCanvas.height = ANALYSIS_HEIGHT;
 
-  recordingCanvas.width = canvas.width;
-  recordingCanvas.height = canvas.height;
+  sampleCanvas.width = ANALYSIS_WIDTH;
+  sampleCanvas.height = ANALYSIS_HEIGHT;
 
-  if (finalPhotoCanvas) {
-    finalPhotoCanvas.width = canvas.width;
-    finalPhotoCanvas.height = canvas.height;
-  }
+  canvas.width = width;
+  canvas.height = height;
+
+  trailCanvas.width = width;
+  trailCanvas.height = height;
 }
 
 function clearTrails() {
@@ -295,89 +177,233 @@ function clearTrails() {
     previousCanvas.height
   );
 
-  lastAnalysisTime = 0;
   previousFrameReady = false;
+  lastAnalysisTime = 0;
 }
 
-async function setCameraExposureMode(mode) {
-  if (!video.srcObject) return;
+/* =========================================
+   TEMPORIZADOR
+========================================= */
 
-  const track = video.srcObject.getVideoTracks()[0];
-  if (!track || !track.applyConstraints) return;
+function formatTime(milliseconds) {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+
+  return (
+    String(minutes).padStart(2, "0") +
+    ":" +
+    String(seconds).padStart(2, "0")
+  );
+}
+
+function updateRecordingTimer() {
+  if (!isRecording) return;
+
+  const elapsed = Date.now() - recordingStartTime;
+
+  setStatus("GRABANDO " + formatTime(elapsed));
+
+  recordingTimer = requestAnimationFrame(
+    updateRecordingTimer
+  );
+}
+
+/* =========================================
+   ZOOM
+========================================= */
+
+async function applyCameraZoom(value) {
+  if (!currentCameraTrack) return;
 
   try {
-    await track.applyConstraints({
+    const capabilities = currentCameraTrack.getCapabilities();
+
+    if (!capabilities.zoom) return;
+
+    const zoom = Math.max(
+      capabilities.zoom.min,
+      Math.min(capabilities.zoom.max, Number(value))
+    );
+
+    await currentCameraTrack.applyConstraints({
+      advanced: [{ zoom }]
+    });
+
+  } catch (error) {
+    console.warn("Zoom no disponible:", error);
+  }
+}
+
+/* =========================================
+   CONTROL DE EXPOSICIÓN DE LA CÁMARA
+========================================= */
+
+async function setCameraExposureMode(mode) {
+  if (!currentCameraTrack) return;
+
+  try {
+    await currentCameraTrack.applyConstraints({
       advanced: [{ exposureMode: mode }]
     });
   } catch (error) {
-    // El dispositivo puede no admitir este ajuste.
+    console.warn("Modo de exposición no disponible:", error);
   }
 }
 
 async function tryLockCameraExposure() {
-  if (!video.srcObject) return;
-
-  const track = video.srcObject.getVideoTracks()[0];
-  if (!track || !track.applyConstraints) return;
+  if (!currentCameraTrack) return;
 
   try {
-    const capabilities = track.getCapabilities
-      ? track.getCapabilities()
-      : {};
+    const capabilities = currentCameraTrack.getCapabilities();
 
     if (
       capabilities.exposureMode &&
       capabilities.exposureMode.includes("manual")
     ) {
-      await track.applyConstraints({
+      await currentCameraTrack.applyConstraints({
         advanced: [{ exposureMode: "manual" }]
       });
     }
   } catch (error) {
-    // Si no se puede bloquear, se mantiene el modo disponible.
+    console.warn("No se pudo bloquear la exposición:", error);
   }
 }
 
+/* =========================================
+   FOTOGRAMA INICIAL
+========================================= */
+
+function captureFirstFrame() {
+  if (!video.videoWidth || !video.videoHeight) {
+    throw new Error("La cámara todavía no tiene imagen");
+  }
+
+  firstFrame = document.createElement("canvas");
+
+  firstFrame.width = canvas.width;
+  firstFrame.height = canvas.height;
+
+  const firstFrameCtx = firstFrame.getContext("2d");
+
+  firstFrameCtx.drawImage(
+    video,
+    0,
+    0,
+    firstFrame.width,
+    firstFrame.height
+  );
+}
+
+/* =========================================
+   PREPARAR FOTOGRAMA DE REFERENCIA
+========================================= */
+
 function resetPreviousFrame() {
-  if (!video.videoWidth || !video.videoHeight) return;
+  if (!video.videoWidth || !video.videoHeight) {
+    previousFrameReady = false;
+    return;
+  }
 
   workCtx.drawImage(
     video,
-    0, 0,
+    0,
+    0,
     ANALYSIS_WIDTH,
     ANALYSIS_HEIGHT
   );
 
   previousCtx.clearRect(
-    0, 0,
+    0,
+    0,
     ANALYSIS_WIDTH,
     ANALYSIS_HEIGHT
   );
 
-  previousCtx.drawImage(workCanvas, 0, 0);
+  previousCtx.drawImage(
+    workCanvas,
+    0,
+    0
+  );
 
   previousFrameReady = true;
 }
 
-function applyCameraZoom(value) {
-  if (!video.srcObject) return;
+/* =========================================
+   ACTIVAR CÁMARA
+========================================= */
 
-  const track = video.srcObject.getVideoTracks()[0];
-  if (!track || !track.applyConstraints) return;
+async function startCamera() {
+  if (isCameraReady) return;
 
-  track.applyConstraints({
-    advanced: [{ zoom: Number(value) }]
-  }).catch(() => {});
-}
-
-function detectLightSource(timestamp) {
-  if (!isRecording || !video.videoWidth || !video.videoHeight) {
+  if (!navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia) {
+    showMessage("El navegador no permite acceder a la cámara");
     return;
   }
 
-  const interval = getAnalysisInterval();
+  try {
+    showMessage("Activando cámara...");
+    setStatus("CONECTANDO");
 
-  if (timestamp - lastAnalysisTime < interval) {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      }
+    });
+
+    video.srcObject = cameraStream;
+
+    currentCameraTrack = cameraStream.getVideoTracks()[0];
+
+    await video.play();
+
+    if (!video.videoWidth || !video.videoHeight) {
+      await new Promise((resolve, reject) => {
+        video.addEventListener("loadedmetadata", resolve, {
+          once: true
+        });
+
+        video.addEventListener("error", reject, {
+          once: true
+        });
+      });
+    }
+
+    updateAnalysisSize();
+    clearTrails();
+
+    firstFrame = null;
+    isCameraReady = true;
+
+    updateButtons();
+
+    showMessage("Cámara preparada. Pulsa Grabar cuando quieras.");
+    setStatus("PREPARADO");
+
+  } catch (error) {
+    isCameraReady = false;
+    currentCameraTrack = null;
+    cameraStream = null;
+
+    updateButtons();
+
+    showMessage("Error al abrir la cámara: " + error.message);
+    setStatus("ERROR DE CÁMARA");
+  }
+}
+
+/* =========================================
+   DETECTOR DE MUESTRAS LUMINOSAS
+========================================= */
+
+function detectLightSource(timestamp) {
+  if (!isRecording || !video.videoWidth) return;
+
+  if (timestamp - lastAnalysisTime < getAnalysisInterval()) {
     return;
   }
 
@@ -385,13 +411,15 @@ function detectLightSource(timestamp) {
 
   workCtx.drawImage(
     video,
-    0, 0,
+    0,
+    0,
     ANALYSIS_WIDTH,
     ANALYSIS_HEIGHT
   );
 
   const current = workCtx.getImageData(
-    0, 0,
+    0,
+    0,
     ANALYSIS_WIDTH,
     ANALYSIS_HEIGHT
   );
@@ -403,7 +431,8 @@ function detectLightSource(timestamp) {
   }
 
   const previous = previousCtx.getImageData(
-    0, 0,
+    0,
+    0,
     ANALYSIS_WIDTH,
     ANALYSIS_HEIGHT
   );
@@ -418,13 +447,14 @@ function detectLightSource(timestamp) {
 
   const outputData = output.data;
 
-  const sensitivity = Number(
-    sensitivityControl?.value || 90
-  );
+  const sensitivity = Number(sensitivityControl.value) || 90;
 
   const brightnessThreshold = Math.max(
     105,
-    Math.min(225, 190 - (sensitivity - 10) * 0.58)
+    Math.min(
+      225,
+      190 - (sensitivity - 10) * 0.58
+    )
   );
 
   const deltaThreshold = 7.5;
@@ -440,6 +470,12 @@ function detectLightSource(timestamp) {
 
     const brightness = Math.max(r, g, b);
 
+    const oldBrightness = Math.max(
+      oldR,
+      oldG,
+      oldB
+    );
+
     const maxDelta = Math.max(
       Math.abs(r - oldR),
       Math.abs(g - oldG),
@@ -447,38 +483,38 @@ function detectLightSource(timestamp) {
     );
 
     const brightnessDelta =
-      brightness - Math.max(oldR, oldG, oldB);
+      brightness - oldBrightness;
 
-    const saturation =
-      brightness > 0
-        ? (brightness - Math.min(r, g, b)) / brightness
-        : 0;
+    const saturation = brightness > 0
+      ? (
+          brightness - Math.min(r, g, b)
+        ) / brightness
+      : 0;
 
-    const isColored = saturation >= 0.16;
+    const coloredLight = saturation >= 0.16;
 
-    const isBrightNeutral =
+    const brightWhiteLight =
       brightness >= Math.max(
         205,
         brightnessThreshold + 18
       );
 
-    const isBrightEnough =
+    const brightEnough =
       brightness >= brightnessThreshold;
 
-    const hasChanged =
+    const changedEnough =
       maxDelta >= deltaThreshold;
 
-    const looksLikeLight =
-      isColored || isBrightNeutral;
-
     if (
-      isBrightEnough &&
-      hasChanged &&
-      looksLikeLight
+      brightEnough &&
+      changedEnough &&
+      (coloredLight || brightWhiteLight)
     ) {
       outputData[i] = r;
       outputData[i + 1] = g;
       outputData[i + 2] = b;
+
+      // Conserva el color del píxel seleccionado.
       outputData[i + 3] = 255;
     }
   }
@@ -486,46 +522,70 @@ function detectLightSource(timestamp) {
   sampleCtx.putImageData(output, 0, 0);
 
   trailCtx.save();
+
   trailCtx.globalCompositeOperation = "lighter";
   trailCtx.imageSmoothingEnabled = false;
 
   trailCtx.drawImage(
     sampleCanvas,
-    0, 0,
+    0,
+    0,
     trailCanvas.width,
     trailCanvas.height
   );
 
   trailCtx.restore();
 
+  // El fotograma actual pasa a ser la nueva referencia.
   previousCtx.putImageData(current, 0, 0);
 }
+
+/* =========================================
+   COMPOSICIÓN DE IMAGEN EN DIRECTO
+========================================= */
 
 function drawLiveComposition() {
   if (!video.videoWidth || !video.videoHeight) return;
 
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.clearRect(
+    0,
+    0,
+    canvas.width,
+    canvas.height
+  );
+
+  // Iván y el entorno aparecen siempre en su
+  // posición actual, sin acumular sus movimientos.
+  ctx.globalCompositeOperation = "source-over";
 
   ctx.drawImage(
     video,
-    0, 0,
+    0,
+    0,
     canvas.width,
     canvas.height
   );
+
+  // Solo la capa luminosa se acumula.
+  ctx.globalCompositeOperation = "lighter";
 
   ctx.drawImage(
     trailCanvas,
-    0, 0,
+    0,
+    0,
     canvas.width,
     canvas.height
   );
+
+  ctx.globalCompositeOperation = "source-over";
 }
 
+/* =========================================
+   BUCLE PRINCIPAL DE IMAGEN
+========================================= */
+
 function processFrames(timestamp) {
-  if (!video.videoWidth || !video.videoHeight) {
-    requestAnimationFrame(processFrames);
-    return;
-  }
+  if (!isCameraReady) return;
 
   if (isRecording) {
     detectLightSource(timestamp);
@@ -533,40 +593,95 @@ function processFrames(timestamp) {
 
   drawLiveComposition();
 
-  requestAnimationFrame(processFrames);
+  animationFrameId = requestAnimationFrame(processFrames);
 }
 
-function formatTime(milliseconds) {
-  const totalSeconds = Math.floor(milliseconds / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
+/* =========================================
+   PREPARAR LIENZO DE GRABACIÓN
+========================================= */
 
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+function createRecordingCanvas() {
+  const recordingCanvas = document.createElement("canvas");
+
+  recordingCanvas.width = canvas.width;
+  recordingCanvas.height = canvas.height;
+
+  const recordingCtx = recordingCanvas.getContext("2d");
+
+  return {
+    canvas: recordingCanvas,
+    ctx: recordingCtx
+  };
 }
 
-function updateRecordingTimer() {
-  if (!isRecording) return;
+let recordingSurface = null;
 
-  const elapsed = Date.now() - recordingStartTime;
+/* =========================================
+   DIBUJAR CADA FOTOGRAMA DEL VÍDEO
+========================================= */
 
-  if (timerDisplay) {
-    timerDisplay.textContent = formatTime(elapsed);
-  }
+function drawRecordingFrame() {
+  if (!recordingSurface || !video.videoWidth) return;
 
-  recordingTimer = requestAnimationFrame(updateRecordingTimer);
+  const recordingCtx = recordingSurface.ctx;
+  const recordingCanvas = recordingSurface.canvas;
+
+  recordingCtx.clearRect(
+    0,
+    0,
+    recordingCanvas.width,
+    recordingCanvas.height
+  );
+
+  recordingCtx.globalCompositeOperation = "source-over";
+
+  // Imagen actual de cámara: Iván no deja fantasmas.
+  recordingCtx.drawImage(
+    video,
+    0,
+    0,
+    recordingCanvas.width,
+    recordingCanvas.height
+  );
+
+  // Capa luminosa acumulada.
+  recordingCtx.globalCompositeOperation = "lighter";
+
+  recordingCtx.drawImage(
+    trailCanvas,
+    0,
+    0,
+    recordingCanvas.width,
+    recordingCanvas.height
+  );
+
+  recordingCtx.globalCompositeOperation = "source-over";
 }
+
+/* =========================================
+   INICIAR GRABACIÓN
+========================================= */
 
 async function startRecording() {
   if (isRecording) return;
 
-  if (!video.srcObject || video.readyState < 2) {
+  if (!isCameraReady || !cameraStream) {
     showMessage("Primero debes activar la cámara");
     return;
   }
 
-  clearTrails();
+  if (!window.MediaRecorder ||
+      !HTMLCanvasElement.prototype.captureStream) {
+    showMessage("Este navegador no permite grabar vídeo");
+    return;
+  }
 
   try {
+    showMessage("Preparando captura de luz...");
+    setStatus("PREPARANDO");
+
+    clearTrails();
+
     await setCameraExposureMode("continuous");
 
     await new Promise(resolve => setTimeout(resolve, 2500));
@@ -576,16 +691,11 @@ async function startRecording() {
     captureFirstFrame();
     resetPreviousFrame();
 
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    resetPreviousFrame();
-
-    recordingCanvas.width = canvas.width;
-    recordingCanvas.height = canvas.height;
+    recordingSurface = createRecordingCanvas();
 
     drawRecordingFrame();
 
-    const stream = recordingCanvas.captureStream(20);
+    const stream = recordingSurface.canvas.captureStream(20);
 
     const mimeTypes = [
       "video/webm;codecs=vp9",
@@ -602,6 +712,7 @@ async function startRecording() {
       : new MediaRecorder(stream);
 
     recordedChunks = [];
+    recordingBlob = null;
 
     mediaRecorder.ondataavailable = event => {
       if (event.data && event.data.size > 0) {
@@ -609,10 +720,17 @@ async function startRecording() {
       }
     };
 
+    mediaRecorder.onerror = event => {
+      console.error("Error de grabación:", event.error);
+      showMessage("Se ha producido un error al grabar");
+    };
+
     mediaRecorder.onstop = () => {
       recordingBlob = new Blob(recordedChunks, {
         type: mediaRecorder.mimeType || "video/webm"
       });
+
+      showMessage("Vídeo preparado para guardar");
     };
 
     mediaRecorder.start(500);
@@ -621,16 +739,27 @@ async function startRecording() {
     recordingStartTime = Date.now();
     lastAnalysisTime = 0;
 
+    updateButtons();
     updateRecordingTimer();
 
-    showMessage("Grabando luz...");
-    setMainButton("Detener grabación", true);
+    setStatus("GRABANDO");
+    showMessage("Capturando luz...");
 
   } catch (error) {
     isRecording = false;
-    showMessage("No se pudo iniciar la grabación: " + error.message);
+
+    updateButtons();
+
+    showMessage("No se pudo iniciar: " + error.message);
+    setStatus("PREPARADO");
+
+    console.error(error);
   }
 }
+
+/* =========================================
+   DETENER GRABACIÓN
+========================================= */
 
 function stopRecording() {
   if (!isRecording) return;
@@ -651,118 +780,247 @@ function stopRecording() {
 
   setCameraExposureMode("continuous");
 
+  updateButtons();
+
+  setStatus("DETENIDO");
   showMessage("Grabación detenida");
-  setMainButton("Iniciar grabación", true);
+}
 
-  if (timerDisplay) {
-    timerDisplay.textContent = formatTime(
-      Date.now() - recordingStartTime
-    );
+/* =========================================
+   ACTUALIZACIÓN CONTINUA DEL VÍDEO GRABADO
+========================================= */
+
+let recordingAnimationId = null;
+
+function recordingCompositionLoop() {
+  if (!isCameraReady) return;
+
+  if (isRecording && recordingSurface) {
+    drawRecordingFrame();
   }
-}
 
-function drawRecordingFrame() {
-  if (!recordingCtx) return;
-
-  recordingCtx.clearRect(
-    0, 0,
-    recordingCanvas.width,
-    recordingCanvas.height
-  );
-
-  recordingCtx.drawImage(
-    video,
-    0, 0,
-    recordingCanvas.width,
-    recordingCanvas.height
-  );
-
-  recordingCtx.globalCompositeOperation = "lighter";
-
-  recordingCtx.drawImage(
-    trailCanvas,
-    0, 0,
-    recordingCanvas.width,
-    recordingCanvas.height
-  );
-
-  recordingCtx.globalCompositeOperation = "source-over";
-}
-
-let finalPhotoCanvas = document.createElement("canvas");
-let finalPhotoCtx = finalPhotoCanvas.getContext("2d");
-
-function captureFirstFrame() {
-  if (!video.videoWidth || !video.videoHeight) return;
-
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-
-  finalPhotoCanvas.width = canvas.width;
-  finalPhotoCanvas.height = canvas.height;
-
-  finalPhotoCtx.drawImage(
-    video,
-    0, 0,
-    finalPhotoCanvas.width,
-    finalPhotoCanvas.height
-  );
-
-  firstFrame = document.createElement("canvas");
-  firstFrame.width = canvas.width;
-  firstFrame.height = canvas.height;
-
-  firstFrame.getContext("2d").drawImage(
-    video,
-    0, 0,
-    canvas.width,
-    canvas.height
+  recordingAnimationId = requestAnimationFrame(
+    recordingCompositionLoop
   );
 }
+
+/* =========================================
+   INICIAR LOS BUCLES CUANDO ARRANCA LA CÁMARA
+========================================= */
+
+video.addEventListener("playing", () => {
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId);
+  }
+
+  if (recordingAnimationId) {
+    cancelAnimationFrame(recordingAnimationId);
+  }
+
+  animationFrameId = requestAnimationFrame(processFrames);
+
+  recordingAnimationId = requestAnimationFrame(
+    recordingCompositionLoop
+  );
+});
+
+/* =========================================
+   PANEL DE CONFIGURACIÓN FN
+========================================= */
+
+function openSettings() {
+  settingsPanel.classList.remove("hidden");
+  settingsPanel.setAttribute("aria-hidden", "false");
+}
+
+function closeSettingsPanel() {
+  settingsPanel.classList.add("hidden");
+  settingsPanel.setAttribute("aria-hidden", "true");
+}
+
+settingsButton.addEventListener("click", openSettings);
+
+closeSettings.addEventListener(
+  "click",
+  closeSettingsPanel
+);
+
+/* =========================================
+   CONTROL DE ZOOM
+========================================= */
+
+zoomControl.addEventListener("input", () => {
+  applyCameraZoom(zoomControl.value);
+});
+
+/* =========================================
+   BOTÓN DE CÁMARA
+========================================= */
+
+cameraButton.addEventListener("click", async () => {
+  await startCamera();
+});
+
+/* =========================================
+   BOTÓN DE GRABACIÓN
+========================================= */
+
+recordButton.addEventListener("click", async () => {
+  await startRecording();
+});
+
+/* =========================================
+   BOTÓN DE PARADA
+========================================= */
+
+stopButton.addEventListener("click", () => {
+  stopRecording();
+});
+
+/* =========================================
+   GALERÍA
+========================================= */
+
+galleryButton.addEventListener("click", () => {
+  galleryInput.click();
+});
+
+galleryInput.addEventListener("change", () => {
+  const files = Array.from(galleryInput.files || []);
+
+  if (!files.length) return;
+
+  const file = files[0];
+
+  if (file.type.startsWith("image/")) {
+    const imageURL = URL.createObjectURL(file);
+    const image = new Image();
+
+    image.onload = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      ctx.drawImage(
+        image,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+
+      showMessage("Fotografía cargada desde la galería");
+      URL.revokeObjectURL(imageURL);
+    };
+
+    image.onerror = () => {
+      showMessage("No se pudo abrir la fotografía");
+      URL.revokeObjectURL(imageURL);
+    };
+
+    image.src = imageURL;
+
+  } else if (file.type.startsWith("video/")) {
+    showMessage("Vídeo seleccionado: " + file.name);
+  } else {
+    showMessage("Formato de archivo no compatible");
+  }
+
+  galleryInput.value = "";
+});
+
+/* =========================================
+   CIERRE DEL PANEL CON ESCAPE
+========================================= */
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    closeSettingsPanel();
+  }
+});
+
+/* =========================================
+   FIN DE LA PARTE 6
+========================================= */
+
+/* =========================================
+   CREAR FOTOGRAFÍA FINAL
+========================================= */
 
 function createFinalPhoto() {
   if (!firstFrame) {
-    showMessage("No hay una fotografía inicial");
-    return;
+    showMessage("No existe una fotografía inicial");
+    return null;
   }
+
+  finalPhotoCanvas = document.createElement("canvas");
 
   finalPhotoCanvas.width = firstFrame.width;
   finalPhotoCanvas.height = firstFrame.height;
 
-  finalPhotoCtx.clearRect(
-    0, 0,
-    finalPhotoCanvas.width,
-    finalPhotoCanvas.height
-  );
+  const finalCtx = finalPhotoCanvas.getContext("2d");
 
-  finalPhotoCtx.globalCompositeOperation = "source-over";
+  // Fondo original, sin Iván.
+  finalCtx.globalCompositeOperation = "source-over";
 
-  finalPhotoCtx.drawImage(
+  finalCtx.drawImage(
     firstFrame,
-    0, 0
+    0,
+    0
   );
 
-  finalPhotoCtx.globalCompositeOperation = "lighter";
+  // Añadir las muestras luminosas acumuladas.
+  finalCtx.globalCompositeOperation = "lighter";
 
-  finalPhotoCtx.drawImage(
+  finalCtx.drawImage(
     trailCanvas,
-    0, 0,
+    0,
+    0,
     finalPhotoCanvas.width,
     finalPhotoCanvas.height
   );
 
-  finalPhotoCtx.globalCompositeOperation = "source-over";
+  finalCtx.globalCompositeOperation = "source-over";
 
-  createSaveDialog();
+  return finalPhotoCanvas;
 }
 
-function saveFinalPhoto() {
-  createFinalPhoto();
+/* =========================================
+   DESCARGAR FOTOGRAFÍA
+========================================= */
+
+function downloadFinalPhoto() {
+  const photo = createFinalPhoto();
+
+  if (!photo) return;
+
+  photo.toBlob(blob => {
+    if (!blob) {
+      showMessage("No se pudo preparar la fotografía");
+      return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+
+    link.href = url;
+    link.download = `ivan-capi-lightpainting-${Date.now()}.png`;
+
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+    showMessage("Fotografía preparada para guardar");
+  }, "image/png");
 }
+
+/* =========================================
+   DESCARGAR VÍDEO
+========================================= */
 
 function downloadRecording() {
-  if (!recordingBlob) {
-    showMessage("Todavía no hay vídeo grabado");
+  if (!recordingBlob || !recordingBlob.size) {
+    showMessage("No hay ningún vídeo preparado");
     return;
   }
 
@@ -770,114 +1028,184 @@ function downloadRecording() {
   const link = document.createElement("a");
 
   link.href = url;
-  link.download = `lightpainting-video-${Date.now()}.webm`;
+  link.download = `ivan-capi-lightpainting-${Date.now()}.webm`;
+
+  document.body.appendChild(link);
   link.click();
+  link.remove();
 
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+  showMessage("Vídeo preparado para guardar");
 }
 
-async function startCamera() {
-  try {
-    showMessage("Solicitando acceso a la cámara...");
+/* =========================================
+   VENTANA DE RESULTADOS
+========================================= */
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: "environment",
-        width: { ideal: 1280 },
-        height: { ideal: 720 }
-      }
+function showResultsDialog() {
+  const oldDialog = document.getElementById("resultsDialog");
+
+  if (oldDialog) oldDialog.remove();
+
+  const overlay = document.createElement("div");
+
+  overlay.id = "resultsDialog";
+
+  Object.assign(overlay.style, {
+    position: "fixed",
+    inset: "0",
+    zIndex: "10000",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "20px",
+    background: "rgba(0,0,0,.85)"
+  });
+
+  const panel = document.createElement("div");
+
+  Object.assign(panel.style, {
+    width: "100%",
+    maxWidth: "350px",
+    padding: "24px",
+    borderRadius: "18px",
+    background: "#101522",
+    color: "white",
+    textAlign: "center",
+    fontFamily: "Arial, sans-serif"
+  });
+
+  const title = document.createElement("h2");
+  title.textContent = "Captura terminada";
+
+  const explanation = document.createElement("p");
+  explanation.textContent = "Elige qué quieres guardar.";
+
+  explanation.style.margin = "15px 0";
+
+  function makeButton(text, action) {
+    const button = document.createElement("button");
+
+    button.textContent = text;
+
+    Object.assign(button.style, {
+      display: "block",
+      width: "100%",
+      padding: "13px",
+      marginTop: "10px",
+      borderRadius: "10px",
+      background: "#26354d",
+      color: "white",
+      border: "1px solid rgba(255,255,255,.25)",
+      fontSize: "15px"
     });
 
-    video.srcObject = stream;
+    button.addEventListener("click", action);
 
-    await video.play();
-
-    updateAnalysisSize();
-    clearTrails();
-
-    showMessage("Cámara preparada");
-    requestAnimationFrame(processFrames);
-
-  } catch (error) {
-    showMessage("No se pudo abrir la cámara: " + error.message);
-  }
-}
-
-function installAppEvents() {
-  const startButton =
-    document.getElementById("startButton") ||
-    document.getElementById("mainButton");
-
-  const stopButton =
-    document.getElementById("stopButton");
-
-  const photoButton =
-    document.getElementById("photoButton") ||
-    document.getElementById("saveButton");
-
-  const cameraButton =
-    document.getElementById("cameraButton");
-
-  const videoButton =
-    document.getElementById("videoButton");
-
-  if (cameraButton) {
-    cameraButton.addEventListener("click", startCamera);
+    return button;
   }
 
-  if (startButton) {
-    startButton.addEventListener("click", () => {
-      if (isRecording) {
-        stopRecording();
-      } else {
-        startRecording();
-      }
-    });
-  }
-
-  if (stopButton) {
-    stopButton.addEventListener("click", stopRecording);
-  }
-
-  if (photoButton) {
-    photoButton.addEventListener("click", () => {
-      if (isRecording) {
-        stopRecording();
-      }
-
-      createFinalPhoto();
-    });
-  }
-
-  if (videoButton) {
-    videoButton.addEventListener("click", downloadRecording);
-  }
-
-  createTraceSpeedControl();
-  createClearButton();
-
-  addSliderReadout(
-    sensitivityControl,
-    document.getElementById("sensitivityValue")
+  const photoButton = makeButton(
+    "Guardar fotografía",
+    () => {
+      downloadFinalPhoto();
+      overlay.remove();
+    }
   );
+
+  const videoButton = makeButton(
+    "Guardar vídeo",
+    () => {
+      downloadRecording();
+      overlay.remove();
+    }
+  );
+
+  const closeButton = makeButton(
+    "Cerrar",
+    () => overlay.remove()
+  );
+
+  panel.appendChild(title);
+  panel.appendChild(explanation);
+  panel.appendChild(photoButton);
+  panel.appendChild(videoButton);
+  panel.appendChild(closeButton);
+
+  overlay.appendChild(panel);
+  document.body.appendChild(overlay);
 }
 
-function drawInitialCanvas() {
-  if (!canvas.width) canvas.width = 640;
-  if (!canvas.height) canvas.height = 480;
+/* =========================================
+   PARADA DEFINITIVA DE LA GRABACIÓN
+========================================= */
 
-  if (!trailCanvas.width) trailCanvas.width = canvas.width;
-  if (!trailCanvas.height) trailCanvas.height = canvas.height;
+// Esta versión sustituye a la función stopRecording
+// definida anteriormente.
 
-  if (!recordingCanvas.width) recordingCanvas.width = canvas.width;
-  if (!recordingCanvas.height) recordingCanvas.height = canvas.height;
+function stopRecording() {
+  if (!isRecording) return;
+
+  isRecording = false;
+
+  if (recordingTimer) {
+    cancelAnimationFrame(recordingTimer);
+    recordingTimer = null;
+  }
+
+  updateButtons();
+
+  setStatus("PROCESANDO");
+  showMessage("Preparando los resultados...");
+
+  if (
+    mediaRecorder &&
+    mediaRecorder.state !== "inactive"
+  ) {
+    mediaRecorder.onstop = () => {
+      recordingBlob = new Blob(recordedChunks, {
+        type: mediaRecorder.mimeType || "video/webm"
+      });
+
+      setStatus("PREPARADO");
+      showMessage("Captura terminada");
+
+      showResultsDialog();
+    };
+
+    mediaRecorder.stop();
+
+  } else {
+    setStatus("PREPARADO");
+    showResultsDialog();
+  }
+
+  setCameraExposureMode("continuous");
 }
+
+/* =========================================
+   INICIALIZACIÓN FINAL
+========================================= */
 
 function initializeApp() {
-  drawInitialCanvas();
-  installAppEvents();
-  showMessage("Aplicación preparada");
+  settingsPanel.classList.add("hidden");
+  settingsPanel.setAttribute("aria-hidden", "true");
+
+  isCameraReady = false;
+  isRecording = false;
+
+  updateButtons();
+
+  setStatus("PREPARADO");
+
+  showMessage("Pulsa cámara para comenzar");
+
+  console.log("Iván Capi Lightpainting preparado");
 }
+
+/* =========================================
+   FIN DEL APP.JS
+========================================= */
 
 initializeApp();
