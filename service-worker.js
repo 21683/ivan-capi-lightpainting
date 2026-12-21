@@ -1,5 +1,5 @@
 
-const CACHE_NAME = "ivan-capi-lightpainting-v9";
+const CACHE_NAME = "ivan-capi-lightpainting-v10";
 
 const FILES_TO_CACHE = [
   "./",
