@@ -2,8 +2,8 @@
    IVAN CAPI LIGHTPAINTING
    Seguimiento luminoso real sobre fondo fijo
    - Fondo fijo: la persona que se mueve no queda registrada
-   - Trazas reales: se acumulan los píxeles luminosos
-     (textura, grosor y color reales), sin líneas inventadas
+   - Trazas reales: se acumulan los píxeles luminosos con su
+     color y textura, fotograma a fotograma, sin quemar
    - Solo se captura luz: hacen falta brillo alto, aumento
      respecto al fondo y forma compacta (fuente de luz)
    - Vídeo y fotografía final con el fondo inicial + trazas
@@ -69,24 +69,21 @@ let referenceData = null;
 /* Fotograma anterior del análisis (resolución de análisis) */
 let previousData = null;
 
-/* Energía de luz ya acumulada por píxel (resolución de análisis) */
-let lightEnergy = new Float32Array(0);
-
 /* Buffers reutilizables del análisis */
 let lightMask = new Uint8Array(0);
 let visitedMask = new Uint8Array(0);
 let queue = new Int32Array(0);
 
-const ANALYSIS_LONG_SIDE = 640;
+const ANALYSIS_LONG_SIDE = 1080;
 let ANALYSIS_WIDTH = 360;
 let ANALYSIS_HEIGHT = 300;
 
 let traceSpeed = 75;
-const MIN_ANALYSIS_INTERVAL = 20;
-const MAX_ANALYSIS_INTERVAL = 70;
+const MIN_ANALYSIS_INTERVAL = 35;
+const MAX_ANALYSIS_INTERVAL = 120;
 
 /* =========================================================
-   PANEL DE GUARDADO
+   PANEL DE GUARDADO Y ESTILOS DEL PANEL FN
 ========================================================= */
 
 function installSaveStyles() {
@@ -119,9 +116,25 @@ function installSaveStyles() {
     #saveDialog button.primary { background: #c62838; border-color: #c62838; }
     #saveDialog button.discard { background: transparent; color: #ff9a9a; }
     #clearButton { border-color: rgba(255,255,255,.25); }
+
+    /* Panel FN: cierre siempre visible y sin tapar los botones */
+    #settingsPanel {
+      max-height: calc(100% - 190px);
+      top: calc(50% - 40px);
+    }
+    #settingsPanel #closeSettings {
+      position: sticky;
+      bottom: -22px;
+      z-index: 2;
+      margin-top: 18px;
+    }
   `;
   document.head.appendChild(style);
 }
+
+/* =========================================================
+   PANEL DE GUARDADO
+========================================================= */
 
 function createSaveDialog() {
   installSaveStyles();
@@ -291,7 +304,6 @@ function updateAnalysisSize() {
   addImage = addCtx.createImageData(ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
 
   const total = ANALYSIS_WIDTH * ANALYSIS_HEIGHT;
-  lightEnergy = new Float32Array(total);
   lightMask = new Uint8Array(total);
   visitedMask = new Uint8Array(total);
   queue = new Int32Array(total);
@@ -325,7 +337,6 @@ function clearTrails() {
   if (addCanvas.width && addCanvas.height) {
     addCtx.clearRect(0, 0, addCanvas.width, addCanvas.height);
   }
-  if (lightEnergy.length) lightEnergy.fill(0);
 }
 
 /* =========================================================
@@ -357,7 +368,6 @@ function captureReference() {
     .getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT)
     .data.slice();
   previousData = referenceData.slice();
-  if (lightEnergy.length) lightEnergy.fill(0);
 }
 
 /* =========================================================
@@ -517,7 +527,7 @@ function accumulateLight() {
   // toda la escena parecería "luz nueva" y se grabaría la persona.
   let shiftSum = 0;
   let shiftCount = 0;
-  for (let p = 0, i = 0; p < total; p += 11, i += 44) {
+  for (let p = 0, i = 0; p < total; p += 13, i += 52) {
     const b = Math.max(current[i], current[i + 1], current[i + 2]);
     const pb = Math.max(prev[i], prev[i + 1], prev[i + 2]);
     if (b < 110 && pb < 110) {
@@ -526,7 +536,7 @@ function accumulateLight() {
     }
   }
   const globalShift = shiftCount ? shiftSum / shiftCount : 0;
-  if (Math.abs(globalShift) > 6) {
+  if (Math.abs(globalShift) > 9) {
     previousData = current.slice();
     return;
   }
@@ -538,10 +548,10 @@ function accumulateLight() {
   // 2) Umbrales. "Solo fuente luminosa" exige brillo alto y color
   // saturado o blanco quemado: la piel, la ropa o una pared iluminada
   // no llegan a estos valores.
-  let brightFloor = 232 - normalized * 50;   // 232 -> 182
-  let satMin = 0.50 - normalized * 0.22;     // 0.50 -> 0.28
-  let whiteMin = 228 - normalized * 45;      // 228 -> 183
-  let deltaMin = 34 - normalized * 22;       // 34 -> 12
+  let brightFloor = 236 - normalized * 46;   // 236 -> 190
+  let satMin = 0.52 - normalized * 0.22;     // 0.52 -> 0.30
+  let whiteMin = 232 - normalized * 42;      // 232 -> 190
+  let deltaMin = 36 - normalized * 22;       // 36 -> 14
 
   if (!sourceOnly) {
     brightFloor -= 30;
@@ -626,7 +636,8 @@ function accumulateLight() {
     }
   }
 
-  // 5) Acumulación: se guarda el color real del píxel y se suma su luz.
+  // 5) Capa de luz del fotograma: alfa suave según la intensidad real,
+  // color real de la cámara (textura y grosor auténticos).
   const out = addImage.data;
   let changed = false;
 
@@ -642,17 +653,15 @@ function accumulateLight() {
     const prevB = Math.max(prev[i], prev[i + 1], prev[i + 2]);
     const excess = Math.max(brightness - refB, brightness - prevB);
 
-    // Alfa proporcional a la intensidad: bordes suaves y textura real.
-    const alpha = Math.min(1, 0.30 + excess / 110);
-    if (alpha <= lightEnergy[p] + 0.02) continue;
-
-    const added = alpha - lightEnergy[p];
-    lightEnergy[p] = alpha;
+    // Alfa contenido (0.16–0.55): la luz se va sumando fotograma a
+    // fotograma sin saturar. Un píxel aislado deja una huella tenue y
+    // el borde queda suave.
+    const alpha = Math.max(0.16, Math.min(0.55, 0.16 + excess / 190));
 
     out[i] = r;
     out[i + 1] = g;
     out[i + 2] = b;
-    out[i + 3] = Math.round(added * 255);
+    out[i + 3] = Math.round(alpha * 255);
     changed = true;
   }
 
@@ -662,9 +671,11 @@ function accumulateLight() {
 
   addCtx.putImageData(addImage, 0, 0);
 
+  // 6) Acumulación con "source-over": conserva el color real y la
+  // textura, y no quema las zonas donde la luz pasa varias veces.
   const t = getAnalysisTransform();
   trailCtx.save();
-  trailCtx.globalCompositeOperation = "lighter";
+  trailCtx.globalCompositeOperation = "source-over";
   trailCtx.imageSmoothingEnabled = true;
   trailCtx.drawImage(addCanvas, t.dx, t.dy, t.dw, t.dh);
   trailCtx.restore();
@@ -689,10 +700,9 @@ function drawRecordingFrame() {
     recordingCanvas.height
   );
 
-  // Trazas acumuladas
-  recordingCtx.globalCompositeOperation = "lighter";
-  recordingCtx.drawImage(trailCanvas, 0, 0);
+  // Trazas acumuladas (sin modo aditivo: no queman los colores)
   recordingCtx.globalCompositeOperation = "source-over";
+  recordingCtx.drawImage(trailCanvas, 0, 0);
 }
 
 function processFrames(timestamp) {
@@ -877,7 +887,7 @@ function createFinalPhoto() {
     const finalCtx = finalCanvas.getContext("2d");
 
     finalCtx.drawImage(firstFrame, 0, 0);
-    finalCtx.globalCompositeOperation = "lighter";
+    finalCtx.globalCompositeOperation = "source-over";
     finalCtx.drawImage(trailCanvas, 0, 0);
     finalCtx.globalCompositeOperation = "source-over";
 
@@ -955,11 +965,29 @@ function handleSaveChoice(choice) {
    PANEL FN Y RESTO DE CONTROLES
 ========================================================= */
 
+let settingsBackdrop = null;
+
+function ensureSettingsBackdrop() {
+  if (settingsBackdrop) return settingsBackdrop;
+
+  settingsBackdrop = document.createElement("div");
+  settingsBackdrop.id = "settingsBackdrop";
+  settingsBackdrop.style.cssText =
+    "position:absolute;inset:0;z-index:9;background:rgba(0,0,0,.35);display:none;";
+  settingsBackdrop.addEventListener("click", closeSettingsPanel);
+
+  const app = document.getElementById("app") || document.body;
+  app.appendChild(settingsBackdrop);
+  return settingsBackdrop;
+}
+
 function openSettingsPanel() {
   if (!settingsPanel) return;
+  ensureSettingsBackdrop();
   settingsPanel.classList.remove("hidden");
   settingsPanel.style.removeProperty("display");
   settingsPanel.setAttribute("aria-hidden", "false");
+  settingsBackdrop.style.display = "block";
 }
 
 function closeSettingsPanel() {
@@ -967,6 +995,16 @@ function closeSettingsPanel() {
   settingsPanel.classList.add("hidden");
   settingsPanel.style.display = "none";
   settingsPanel.setAttribute("aria-hidden", "true");
+  if (settingsBackdrop) settingsBackdrop.style.display = "none";
+}
+
+function toggleSettingsPanel() {
+  if (!settingsPanel) return;
+  if (settingsPanel.classList.contains("hidden") || settingsPanel.style.display === "none") {
+    openSettingsPanel();
+  } else {
+    closeSettingsPanel();
+  }
 }
 
 cameraButton?.addEventListener("click", () => {
@@ -981,13 +1019,17 @@ stopButton?.addEventListener("click", stopRecording);
 settingsButton?.addEventListener("click", event => {
   event.preventDefault();
   event.stopPropagation();
-  openSettingsPanel();
+  toggleSettingsPanel();
 });
 
 closeSettings?.addEventListener("click", event => {
   event.preventDefault();
   event.stopPropagation();
   closeSettingsPanel();
+});
+
+window.addEventListener("keydown", event => {
+  if (event.key === "Escape") closeSettingsPanel();
 });
 
 galleryButton?.addEventListener("click", () => galleryInput?.click());
