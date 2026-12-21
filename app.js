@@ -1,21 +1,27 @@
-
 /* =========================================================
    IVAN CAPI LIGHTPAINTING
-   Light painting tipo Live Composite (Olympus / OM System)
-   - Foto base fija: solo para la fotografia final.
-   - Trazas: cada fotograma real de la camara se compara con la
-     base y se acumulan los pixeles de luz con su color real
-     (fusion "lighten" = maximo por canal, sin sumar ni quemar).
-   - VIDEO DEMOSTRATIVO: se graba la escena en directo (la gente
-     moviendose, el proceso) con las trazas superpuestas.
-   - FOTO FINAL: foto base sin personas + solo las trazas.
-   - Sin interpolacion ni trazos inventados: la continuidad sale
-     de los fotogramas reales de la camara.
+   Version 14
+
+   Dos fases separadas para que nada se pierda:
+
+   1) GRABACION (en directo)
+      - Se graba el video tal cual lo ve la camara: personas,
+        movimiento y luces. No se procesa ningun pixel durante la
+        toma, asi que el video es fluido y la escena se ve con su
+        exposicion normal (nadie sale a negro).
+      - Solo se guarda una foto fija de la escena al empezar
+        (foto base) y una referencia de analisis a baja resolucion.
+
+   2) COMPOSICION (despues de parar)
+      - Se reproduce el propio video grabado, fotograma a fotograma,
+        y se acumula la luz de TODOS los fotogramas con fusion
+        "lighten" (maximo por canal), sin sumar ni inventar trazos.
+      - La foto final = foto base (sin personas) + esa capa de luz.
 ========================================================= */
 
 const video = document.getElementById("camera");
 const canvas = document.getElementById("lightCanvas");
-const ctx = canvas.getContext("2d", { willReadFrequently: true });
+const ctx = canvas.getContext("2d");
 
 const cameraButton = document.getElementById("cameraButton");
 const oldRecordButton = document.getElementById("recordButton");
@@ -42,27 +48,29 @@ let recordingCanvasStream = null;
 
 let isRecording = false;
 let isStarting = false;
+let isProcessing = false;
 let animationId = null;
+let showingResult = false;
+let canvasDirty = false;
+
 let zoomCapability = null;
 let digitalZoom = 1;
-
-let lastVideoTime = -1;
-let videoFrameCallbackId = null;
 
 let pendingVideoBlob = null;
 let pendingPhotoBlob = null;
 
-/* El analisis se hace a baja resolucion para poder procesar TODOS
-   los fotogramas de la camara sin saltarse ninguno. */
+let basePhoto = null;      // foto base a resolucion de pantalla
+let baseRefData = null;    // foto base a resolucion de analisis
+
+/* Resolucion de analisis: baja para poder procesar todos los
+   fotogramas, con el mismo encuadre que la pantalla (cover). */
 const ANALYSIS_LONG_SIDE = 512;
 let ANALYSIS_WIDTH = 288;
 let ANALYSIS_HEIGHT = 512;
 
-/* Lienzo de trazas (resolucion de analisis) */
 const trailCanvas = document.createElement("canvas");
 const trailCtx = trailCanvas.getContext("2d");
 
-/* Fotograma actual y capa de luz (resolucion de analisis) */
 const workCanvas = document.createElement("canvas");
 const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
 
@@ -70,28 +78,21 @@ const addCanvas = document.createElement("canvas");
 const addCtx = addCanvas.getContext("2d");
 let addImage = null;
 
-/* Foto base de la toma (resolucion de pantalla) */
-let basePhoto = null;
-
-/* Lienzo de grabacion (resolucion de pantalla) */
 const recordingCanvas = document.createElement("canvas");
 const recordingCtx = recordingCanvas.getContext("2d");
 
-/* Referencia (foto base en resolucion de analisis) y fotograma anterior */
-let referenceData = null;
-let previousData = null;
-
-let lightMask = new Uint8Array(0);
-let visitedMask = new Uint8Array(0);
-let queue = new Int32Array(0);
+let lightMask = null;
+let visitedMask = null;
+let queue = null;
+let buffersReady = false;
 
 let traceSpeed = 75;
 
 /* =========================================================
-   ESTILOS DEL PANEL DE GUARDADO Y DEL PANEL FN
+   ESTILOS
 ========================================================= */
 
-function installSaveStyles() {
+function installStyles() {
   if (document.getElementById("saveDialogStyles")) return;
 
   const style = document.createElement("style");
@@ -141,7 +142,7 @@ function installSaveStyles() {
 ========================================================= */
 
 function createSaveDialog() {
-  installSaveStyles();
+  installStyles();
   if (document.getElementById("saveDialog")) return;
 
   const dialog = document.createElement("div");
@@ -181,11 +182,11 @@ function showMessage(text) {
 
 function setMainButton(recording) {
   if (!cameraButton) return;
-  cameraButton.disabled = false;
+  cameraButton.disabled = recording === null;
   cameraButton.innerHTML = recording
     ? '<span>■</span><small>Parar</small>'
     : '<span>●</span><small>Grabar</small>';
-  cameraButton.classList.toggle("recording", recording);
+  cameraButton.classList.toggle("recording", !!recording);
 }
 
 function createTraceSpeedControl() {
@@ -259,62 +260,84 @@ function createClearButton() {
   else mainButtons.appendChild(button);
 
   button.addEventListener("click", () => {
+    if (isRecording || isProcessing) return;
     clearTrails();
-    showMessage("Trazas borradas");
+    pendingVideoBlob = null;
+    pendingPhotoBlob = null;
+    basePhoto = null;
+    baseRefData = null;
+    showingResult = false;
+    canvasDirty = true;
+    recordingStatus.textContent = "CAMARA ACTIVA";
+    showMessage("Vista limpia");
   });
 }
 
 /* =========================================================
-   TAMAÑOS Y ENCUADRE (object-fit: cover + zoom)
+   TAMAÑOS Y ENCUADRE (cover + zoom digital)
 ========================================================= */
 
 function getZoomFactor() {
-  return zoomCapability ? 1 : digitalZoom;
+  return digitalZoom;
 }
 
-function updateAnalysisSize() {
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  if (!vw || !vh) return;
+function ensureAnalysisBuffers(width, height) {
+  if (buffersReady && addCanvas.width === width && addCanvas.height === height) return;
 
-  const scale = ANALYSIS_LONG_SIDE / Math.max(vw, vh);
-  ANALYSIS_WIDTH = Math.max(64, Math.round(vw * scale));
-  ANALYSIS_HEIGHT = Math.max(64, Math.round(vh * scale));
+  ANALYSIS_WIDTH = width;
+  ANALYSIS_HEIGHT = height;
 
-  workCanvas.width = ANALYSIS_WIDTH;
-  workCanvas.height = ANALYSIS_HEIGHT;
+  workCanvas.width = width;
+  workCanvas.height = height;
 
-  trailCanvas.width = ANALYSIS_WIDTH;
-  trailCanvas.height = ANALYSIS_HEIGHT;
+  trailCanvas.width = width;
+  trailCanvas.height = height;
 
-  addCanvas.width = ANALYSIS_WIDTH;
-  addCanvas.height = ANALYSIS_HEIGHT;
-  addImage = addCtx.createImageData(ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+  addCanvas.width = width;
+  addCanvas.height = height;
+  addImage = addCtx.createImageData(width, height);
 
-  const total = ANALYSIS_WIDTH * ANALYSIS_HEIGHT;
+  const total = width * height;
   lightMask = new Uint8Array(total);
   visitedMask = new Uint8Array(total);
   queue = new Int32Array(total);
 
-  referenceData = null;
-  previousData = null;
+  buffersReady = true;
+}
+
+function setAnalysisSizeFromDisplay() {
+  const w = Math.max(1, canvas.width || window.innerWidth);
+  const h = Math.max(1, canvas.height || window.innerHeight);
+  const aspect = w / h;
+
+  const aw = aspect >= 1
+    ? ANALYSIS_LONG_SIDE
+    : Math.max(64, Math.round(ANALYSIS_LONG_SIDE * aspect));
+  const ah = aspect >= 1
+    ? Math.max(64, Math.round(ANALYSIS_LONG_SIDE / aspect))
+    : ANALYSIS_LONG_SIDE;
+
+  ensureAnalysisBuffers(aw, ah);
 }
 
 function resizeDisplayCanvas() {
   const width = Math.max(1, Math.floor(video.clientWidth || window.innerWidth));
   const height = Math.max(1, Math.floor(video.clientHeight || window.innerHeight));
 
-  if (canvas.width === width && canvas.height === height) return;
-  if (isRecording || pendingVideoBlob || pendingPhotoBlob) return;
+  if (canvas.width === width && canvas.height === height && buffersReady) return;
+  if (isRecording || isProcessing) return;
 
   canvas.width = width;
   canvas.height = height;
   recordingCanvas.width = width;
   recordingCanvas.height = height;
+
+  setAnalysisSizeFromDisplay();
+  canvasDirty = true;
 }
 
-// Dibuja una fuente con el mismo encuadre que la vista previa:
-// relleno tipo cover + zoom digital centrado.
+// Dibuja con el mismo encuadre que la vista previa: relleno tipo
+// cover + zoom digital centrado.
 function drawCover(context, source, sourceWidth, sourceHeight, targetWidth, targetHeight) {
   if (!sourceWidth || !sourceHeight) return;
   const scale = Math.max(targetWidth / sourceWidth, targetHeight / sourceHeight) * getZoomFactor();
@@ -327,25 +350,23 @@ function drawTrailLayer(context, targetWidth, targetHeight) {
   context.save();
   context.globalCompositeOperation = "lighten";
   context.imageSmoothingEnabled = true;
-  drawCover(context, trailCanvas, ANALYSIS_WIDTH, ANALYSIS_HEIGHT, targetWidth, targetHeight);
+  context.drawImage(trailCanvas, 0, 0, targetWidth, targetHeight);
   context.restore();
 }
 
 function clearTrails() {
-  trailCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
-  if (addCanvas.width && addCanvas.height) {
-    addCtx.clearRect(0, 0, addCanvas.width, addCanvas.height);
+  if (buffersReady) {
+    trailCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
   }
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  canvasDirty = true;
 }
 
 /* =========================================================
    FOTO BASE DE LA TOMA
 ========================================================= */
 
-// Foto base a resolucion de pantalla: sera el fondo de la foto
-// final, sin personas.
-function captureBasePhoto() {
+function captureBase() {
   if (!video.videoWidth || !video.videoHeight) return false;
 
   const width = Math.max(1, Math.floor(video.clientWidth || window.innerWidth));
@@ -354,48 +375,25 @@ function captureBasePhoto() {
   const base = document.createElement("canvas");
   base.width = width;
   base.height = height;
-  drawCover(base.getContext("2d"), video, video.videoWidth, video.videoHeight, width, height);
+  const baseCtx = base.getContext("2d");
+  baseCtx.fillStyle = "#080d18";
+  baseCtx.fillRect(0, 0, width, height);
+  drawCover(baseCtx, video, video.videoWidth, video.videoHeight, width, height);
 
   basePhoto = base;
+
+  // Referencia de analisis: mismo encuadre que la grabacion.
+  workCtx.drawImage(video, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+  baseRefData = workCtx
+    .getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT)
+    .data.slice();
+
   return true;
 }
 
-// Referencia de la escena a resolucion de analisis.
-function captureReference() {
-  if (!video.videoWidth) return;
-  workCtx.drawImage(video, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
-  referenceData = workCtx
-    .getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT)
-    .data.slice();
-  previousData = referenceData.slice();
-}
-
 /* =========================================================
-   CÁMARA Y EXPOSICIÓN
+   CÁMARA
 ========================================================= */
-
-async function setCameraExposureMode(mode) {
-  const track = cameraStream?.getVideoTracks()[0];
-  if (!track || !track.getCapabilities || !track.applyConstraints) return false;
-
-  try {
-    const capabilities = track.getCapabilities();
-    const modes = capabilities.exposureMode || [];
-    if (!modes.includes(mode)) return false;
-
-    await track.applyConstraints({
-      advanced: [{ exposureMode: mode }]
-    });
-    return true;
-  } catch (error) {
-    console.info("Modo de exposición no disponible:", error);
-    return false;
-  }
-}
-
-async function tryLockCameraExposure() {
-  return await setCameraExposureMode("locked");
-}
 
 async function startCamera() {
   if (cameraStream) return true;
@@ -406,15 +404,13 @@ async function startCamera() {
   }
 
   try {
-    // Alta tasa de fotogramas: cuantos más fotogramas reales por
-    // segundo, más seguida sale la traza sin inventar nada.
     cameraStream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
         facingMode: { ideal: "environment" },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 60, max: 60 }
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 30 }
       }
     });
 
@@ -427,19 +423,17 @@ async function startCamera() {
       });
     }
 
-    updateAnalysisSize();
     resizeDisplayCanvas();
+    setAnalysisSizeFromDisplay();
 
     basePhoto = null;
-    referenceData = null;
-    previousData = null;
+    baseRefData = null;
+    showingResult = false;
 
     await setupZoom();
 
     const track = cameraStream.getVideoTracks()[0];
-    if (track?.getSettings) {
-      console.info("Camara:", track.getSettings());
-    }
+    if (track?.getSettings) console.info("Camara:", track.getSettings());
 
     recordingStatus.textContent = "CAMARA ACTIVA";
     setMainButton(false);
@@ -489,6 +483,14 @@ async function setupZoom() {
 
 zoomControl?.addEventListener("input", async () => {
   if (!cameraStream) return;
+
+  // El zoom queda fijo durante la toma para que el encuadre del
+  // video, la foto base y la capa de luz coincidan.
+  if (isRecording || isProcessing) {
+    showMessage("Zoom fijo durante la toma");
+    return;
+  }
+
   const track = cameraStream.getVideoTracks()[0];
   const value = Number(zoomControl.value);
 
@@ -510,23 +512,25 @@ zoomControl?.addEventListener("input", async () => {
 });
 
 /* =========================================================
-   ACUMULACIÓN DE LUZ REAL (Lighten / Live Composite)
+   ACUMULACIÓN DE LUZ (Lighten / Live Composite)
 ========================================================= */
 
-function accumulateFrame() {
-  if (!referenceData || video.readyState < 2) return;
+// Compara un fotograma con la foto base y con el anterior y suma
+// a la capa de trazas solo la luz nueva, con su color real.
+function accumulateSource(source, prevRef) {
+  if (!baseRefData || buffersReady === false) return;
 
   const width = ANALYSIS_WIDTH;
   const height = ANALYSIS_HEIGHT;
   const total = width * height;
 
-  workCtx.drawImage(video, 0, 0, width, height);
+  workCtx.drawImage(source, 0, 0, width, height);
   const current = workCtx.getImageData(0, 0, width, height).data;
-  const ref = referenceData;
-  const prev = previousData || referenceData;
+  const ref = baseRefData;
+  const prev = prevRef.data || baseRefData;
 
-  // 1) Salto global de exposición (automático de la cámara): se
-  // descarta el fotograma para no grabar toda la escena como luz.
+  // 1) Salto global de exposicion: se descarta el fotograma para no
+  // grabar toda la escena como si fuese luz.
   let shiftSum = 0;
   let shiftCount = 0;
   for (let p = 0, i = 0; p < total; p += 17, i += 68) {
@@ -538,8 +542,8 @@ function accumulateFrame() {
     }
   }
   const globalShift = shiftCount ? shiftSum / shiftCount : 0;
-  if (Math.abs(globalShift) > 16) {
-    previousData = current;
+  if (Math.abs(globalShift) > 24) {
+    prevRef.data = current;
     return;
   }
 
@@ -548,10 +552,10 @@ function accumulateFrame() {
   const density = traceSpeed / 100;
   const sourceOnly = (captureModeControl?.value || "source") === "source";
 
-  let brightFloor = 236 - normalized * 46;   // 236 -> 190
-  let satMin = 0.52 - normalized * 0.22;     // 0.52 -> 0.30
-  let whiteMin = 232 - normalized * 42;      // 232 -> 190
-  let deltaMin = 36 - normalized * 22;       // 36 -> 14
+  let brightFloor = 236 - normalized * 46;
+  let satMin = 0.52 - normalized * 0.22;
+  let whiteMin = 232 - normalized * 42;
+  let deltaMin = 36 - normalized * 22;
 
   deltaMin -= density * 8;
   if (deltaMin < 6) deltaMin = 6;
@@ -567,7 +571,7 @@ function accumulateFrame() {
   visitedMask.fill(0);
 
   // 2) Píxeles candidatos: más brillantes que la base y que el
-  // fotograma anterior, con color de luz.
+  // fotograma anterior.
   for (let p = 0, i = 0; p < total; p++, i += 4) {
     const r = current[i];
     const g = current[i + 1];
@@ -637,9 +641,7 @@ function accumulateFrame() {
     }
   }
 
-  // 4) Capa de luz de ESTE fotograma, con su color real y alfa
-  // suave según la intensidad. No se dibuja nada que no esté en la
-  // cámara.
+  // 4) Capa de luz de ESTE fotograma, con su color real.
   const out = addImage.data;
   let changed = false;
 
@@ -654,8 +656,7 @@ function accumulateFrame() {
     const refB = Math.max(ref[i], ref[i + 1], ref[i + 2]);
     const prevB = Math.max(prev[i], prev[i + 1], prev[i + 2]);
     const excess = Math.max(brightness - refB, brightness - prevB);
-
-    const alpha = Math.min(1, 0.35 + excess / 130);
+    const alpha = Math.min(1, 0.45 + excess / 110);
 
     out[i] = r;
     out[i + 1] = g;
@@ -664,15 +665,14 @@ function accumulateFrame() {
     changed = true;
   }
 
-  previousData = current;
+  prevRef.data = current;
 
   if (!changed) return;
 
   addCtx.putImageData(addImage, 0, 0);
 
-  // 5) Fusión "Lighten" (máximo por canal): un píxel de la traza
-  // solo se sustituye si el nuevo es más claro. No se suma luz, no
-  // se quema y se conserva el color real.
+  // 5) Fusión "Lighten" (máximo por canal): un píxel solo se
+  // sustituye si el nuevo es más claro. No se suma luz.
   trailCtx.save();
   trailCtx.globalCompositeOperation = "lighten";
   trailCtx.imageSmoothingEnabled = true;
@@ -684,10 +684,8 @@ function accumulateFrame() {
    VISTA PREVIA Y GRABACIÓN
 ========================================================= */
 
-// Vídeo de demostración: la escena en directo (personas incluidas)
-// con las trazas acumuladas encima.
 function drawRecordingFrame() {
-  if (!recordingCanvas.width) return;
+  if (!recordingCanvas.width || !recordingCanvas.height) return;
 
   recordingCtx.globalCompositeOperation = "source-over";
   recordingCtx.fillStyle = "#080d18";
@@ -696,48 +694,22 @@ function drawRecordingFrame() {
   drawCover(
     recordingCtx,
     video,
-    video.videoWidth || ANALYSIS_WIDTH,
-    video.videoHeight || ANALYSIS_HEIGHT,
+    video.videoWidth || 1280,
+    video.videoHeight || 720,
     recordingCanvas.width,
     recordingCanvas.height
   );
-
-  drawTrailLayer(recordingCtx, recordingCanvas.width, recordingCanvas.height);
-}
-
-function onVideoFrame() {
-  if (cameraStream && isRecording && referenceData) {
-    accumulateFrame();
-  }
-  videoFrameCallbackId = video.requestVideoFrameCallback(onVideoFrame);
 }
 
 function processFrames() {
   if (!cameraStream) return;
 
   if (video.readyState >= 2) {
-    resizeDisplayCanvas();
-
-    if (isRecording) {
-      if (videoFrameCallbackId === null && video.currentTime !== lastVideoTime) {
-        lastVideoTime = video.currentTime;
-        accumulateFrame();
-      }
-
-      // Vista previa: la luz encima del vídeo en directo
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      drawTrailLayer(ctx, canvas.width, canvas.height);
-
+    if (isRecording && !isProcessing) {
       drawRecordingFrame();
-    } else {
+    } else if (!showingResult && canvasDirty) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (pendingVideoBlob || pendingPhotoBlob) {
-        // Toma terminada: se mantiene la vista del resultado
-        if (basePhoto) {
-          ctx.drawImage(basePhoto, 0, 0, canvas.width, canvas.height);
-          drawTrailLayer(ctx, canvas.width, canvas.height);
-        }
-      }
+      canvasDirty = false;
     }
   }
 
@@ -783,7 +755,7 @@ function getVideoFormat() {
 ========================================================= */
 
 async function startRecording() {
-  if (isRecording || isStarting) return;
+  if (isRecording || isStarting || isProcessing) return;
 
   if (!cameraStream) {
     const ready = await startCamera();
@@ -791,7 +763,7 @@ async function startRecording() {
   }
 
   if (!window.MediaRecorder || !recordingCanvas.captureStream) {
-    showMessage("Este navegador no permite grabar el vídeo compuesto.");
+    showMessage("Este navegador no permite grabar vídeo desde la cámara.");
     return;
   }
 
@@ -800,26 +772,16 @@ async function startRecording() {
 
   try {
     await waitForTimer(Number(timerControl?.value || 0));
+    await new Promise(resolve => setTimeout(resolve, 250));
 
-    await setCameraExposureMode("continuous");
-
-    await new Promise(resolve => {
-      showMessage("Midiendo la escena...");
-      setTimeout(resolve, 2500);
-    });
-
-    const exposureLocked = await tryLockCameraExposure();
-    if (!exposureLocked) {
-      console.info("Este dispositivo/navegador no permite bloquear la exposición.");
-    }
-
-    await new Promise(resolve => setTimeout(resolve, 300));
+    resizeDisplayCanvas();
+    setAnalysisSizeFromDisplay();
 
     clearTrails();
+    showingResult = false;
 
-    // Foto base: único momento en que se captura el fondo de la foto.
-    if (!captureBasePhoto()) throw new Error("No se pudo capturar el fondo inicial.");
-    captureReference();
+    // Foto base: la escena sin personas, tomada ahora.
+    if (!captureBase()) throw new Error("No se pudo capturar la escena inicial.");
 
     recordedChunks = [];
     const format = getVideoFormat();
@@ -836,19 +798,14 @@ async function startRecording() {
     recorder.onstop = finishRecording;
 
     isRecording = true;
-    lastVideoTime = video.currentTime;
-
-    if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
-      videoFrameCallbackId = video.requestVideoFrameCallback(onVideoFrame);
-    }
-
-    recorder.start(500);
+    drawRecordingFrame();
+    recorder.start(1000);
 
     isStarting = false;
     cameraButton.disabled = false;
     setMainButton(true);
     recordingStatus.textContent = "GRABANDO";
-    showMessage("Grabando. Mueve la fuente luminosa.");
+    showMessage("Grabando. Haz el lightpainting y pulsa Parar al terminar.");
 
   } catch (error) {
     console.error(error);
@@ -856,7 +813,6 @@ async function startRecording() {
     isStarting = false;
     cameraButton.disabled = false;
     setMainButton(false);
-    await setCameraExposureMode("continuous");
     showMessage("No se pudo iniciar la grabación.");
   }
 }
@@ -868,11 +824,6 @@ function stopRecording() {
   setMainButton(false);
   recordingStatus.textContent = "FINALIZANDO";
 
-  if (videoFrameCallbackId !== null) {
-    video.cancelVideoFrameCallback?.(videoFrameCallbackId);
-    videoFrameCallbackId = null;
-  }
-
   if (recorder.state !== "inactive") recorder.stop();
 
   if (recordingCanvasStream) {
@@ -880,53 +831,144 @@ function stopRecording() {
     recordingCanvasStream = null;
   }
 
-  setCameraExposureMode("continuous");
-
   showMessage("Preparando la toma...");
 }
+
+/* =========================================================
+   COMPOSICIÓN FUERA DE LÍNEA (fotograma a fotograma)
+========================================================= */
 
 async function finishRecording() {
   const mimeType = recorder?.mimeType || "video/webm";
   pendingVideoBlob = new Blob(recordedChunks, { type: mimeType });
-  pendingPhotoBlob = await createFinalPhoto();
+  recordedChunks = [];
 
+  isProcessing = true;
+  recordingStatus.textContent = "PROCESANDO 0%";
+  showMessage("Componiendo la fotografía...");
+
+  try {
+    await buildComposite(pendingVideoBlob);
+    pendingPhotoBlob = await createFinalPhoto();
+    showFinalPreview();
+  } catch (error) {
+    console.error("Error al componer:", error);
+    pendingPhotoBlob = null;
+  }
+
+  isProcessing = false;
   recordingStatus.textContent = "TOMA FINALIZADA";
   createSaveDialog();
   document.getElementById("saveDialog").classList.add("visible");
+}
+
+// Reproduce el propio video grabado y acumula todos sus fotogramas.
+function buildComposite(blob) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(blob);
+    const hidden = document.createElement("video");
+    hidden.muted = true;
+    hidden.playsInline = true;
+    hidden.preload = "auto";
+    hidden.src = url;
+    hidden.style.cssText = "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;";
+    document.body.appendChild(hidden);
+
+    const prevRef = { data: baseRefData ? baseRefData.slice() : null };
+    let done = false;
+    let fallbackTimer = null;
+
+    function finish() {
+      if (done) return;
+      done = true;
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      hidden.pause();
+      hidden.removeAttribute("src");
+      hidden.load();
+      hidden.remove();
+      URL.revokeObjectURL(url);
+      resolve();
+    }
+
+    hidden.addEventListener("ended", finish, { once: true });
+    hidden.addEventListener("error", finish, { once: true });
+
+    function step() {
+      if (done) return;
+      accumulateSource(hidden, prevRef);
+      const pct = hidden.duration
+        ? Math.min(100, Math.round(hidden.currentTime / hidden.duration * 100))
+        : 0;
+      recordingStatus.textContent = "PROCESANDO " + pct + "%";
+      if (!hidden.ended) hidden.requestVideoFrameCallback(step);
+    }
+
+    function start() {
+      if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
+        hidden.requestVideoFrameCallback(step);
+      } else {
+        fallbackTimer = setInterval(() => {
+          if (done || hidden.ended) return;
+          accumulateSource(hidden, prevRef);
+          const pct = hidden.duration
+            ? Math.min(100, Math.round(hidden.currentTime / hidden.duration * 100))
+            : 0;
+          recordingStatus.textContent = "PROCESANDO " + pct + "%";
+        }, 33);
+      }
+
+      hidden.play().catch(() => finish());
+    }
+
+    if (hidden.readyState >= 1) start();
+    else hidden.addEventListener("loadedmetadata", start, { once: true });
+  });
 }
 
 /* =========================================================
    FOTOGRAFÍA FINAL: FOTO BASE + TRAZAS (sin personas)
 ========================================================= */
 
+function composeFinalCanvas() {
+  if (!basePhoto) return null;
+
+  const finalCanvas = document.createElement("canvas");
+  finalCanvas.width = basePhoto.width;
+  finalCanvas.height = basePhoto.height;
+  const finalCtx = finalCanvas.getContext("2d");
+
+  finalCtx.drawImage(basePhoto, 0, 0);
+
+  finalCtx.save();
+  finalCtx.globalCompositeOperation = "lighten";
+  finalCtx.imageSmoothingEnabled = true;
+  finalCtx.drawImage(trailCanvas, 0, 0, finalCanvas.width, finalCanvas.height);
+  finalCtx.restore();
+
+  return finalCanvas;
+}
+
 function createFinalPhoto() {
   return new Promise(resolve => {
-    if (!basePhoto) return resolve(null);
-
-    const finalCanvas = document.createElement("canvas");
-    finalCanvas.width = basePhoto.width;
-    finalCanvas.height = basePhoto.height;
-    const finalCtx = finalCanvas.getContext("2d");
-
-    finalCtx.drawImage(basePhoto, 0, 0);
-
-    // Trazas encima de la foto base con fusión "lighten": solo se
-    // añade la luz, la escena original no se modifica.
-    finalCtx.save();
-    finalCtx.globalCompositeOperation = "lighten";
-    finalCtx.imageSmoothingEnabled = true;
-    drawCover(
-      finalCtx,
-      trailCanvas,
-      ANALYSIS_WIDTH,
-      ANALYSIS_HEIGHT,
-      finalCanvas.width,
-      finalCanvas.height
-    );
-    finalCtx.restore();
-
+    const finalCanvas = composeFinalCanvas();
+    if (!finalCanvas) return resolve(null);
     finalCanvas.toBlob(blob => resolve(blob), "image/jpeg", 0.95);
   });
+}
+
+function showFinalPreview() {
+  const finalCanvas = composeFinalCanvas();
+  if (!finalCanvas) return;
+
+  if (canvas.width !== finalCanvas.width || canvas.height !== finalCanvas.height) {
+    canvas.width = finalCanvas.width;
+    canvas.height = finalCanvas.height;
+  }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(finalCanvas, 0, 0);
+
+  showingResult = true;
+  canvasDirty = false;
 }
 
 /* =========================================================
@@ -974,6 +1016,9 @@ function handleSaveChoice(choice) {
     pendingPhotoBlob = null;
     clearTrails();
     basePhoto = null;
+    baseRefData = null;
+    showingResult = false;
+    canvasDirty = true;
     showMessage("Toma descartada");
     recordingStatus.textContent = "CAMARA ACTIVA";
     return;
@@ -1044,6 +1089,7 @@ function toggleSettingsPanel() {
 }
 
 cameraButton?.addEventListener("click", () => {
+  if (isProcessing) return;
   if (isRecording) stopRecording();
   else startRecording();
 });
@@ -1076,7 +1122,7 @@ galleryInput?.addEventListener("change", event => {
 });
 
 window.addEventListener("resize", () => {
-  if (!cameraStream || isRecording || pendingVideoBlob || pendingPhotoBlob) return;
+  if (!cameraStream || isRecording || isProcessing) return;
   resizeDisplayCanvas();
 });
 
@@ -1122,4 +1168,4 @@ window.addEventListener("load", () => {
   startCamera();
 });
 
-console.log("Iván Capi Lightpainting preparado");
+console.log("Iván Capi Lightpainting preparado (v14)");
