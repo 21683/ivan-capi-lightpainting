@@ -4,7 +4,8 @@
    - Fondo fijo: la persona que se mueve no queda registrada
    - Trazas reales: se acumulan los píxeles luminosos
      (textura, grosor y color reales), sin líneas inventadas
-   - Varias luces a la vez, sin saltos ni cortes
+   - Solo se captura luz: hacen falta brillo alto, aumento
+     respecto al fondo y forma compacta (fuente de luz)
    - Vídeo y fotografía final con el fondo inicial + trazas
 ========================================================= */
 
@@ -65,8 +66,16 @@ let addImage = null;
 /* Referencia fija del fondo (resolución de análisis) */
 let referenceData = null;
 
+/* Fotograma anterior del análisis (resolución de análisis) */
+let previousData = null;
+
 /* Energía de luz ya acumulada por píxel (resolución de análisis) */
 let lightEnergy = new Float32Array(0);
+
+/* Buffers reutilizables del análisis */
+let lightMask = new Uint8Array(0);
+let visitedMask = new Uint8Array(0);
+let queue = new Int32Array(0);
 
 const ANALYSIS_LONG_SIDE = 640;
 let ANALYSIS_WIDTH = 360;
@@ -245,8 +254,8 @@ function getZoomFactor() {
   return zoomCapability ? 1 : digitalZoom;
 }
 
-// Dibuja una fuente (vídeo, foto o capa de análisis) con el mismo
-// encuadre que la vista previa: cover + zoom digital centrado.
+// Dibuja una fuente (vídeo o foto) con el mismo encuadre que la vista
+// previa: cover + zoom digital centrado.
 function drawCover(context, source, sourceWidth, sourceHeight, targetWidth, targetHeight) {
   if (!sourceWidth || !sourceHeight) return;
   const scale = Math.max(targetWidth / sourceWidth, targetHeight / sourceHeight) * getZoomFactor();
@@ -281,8 +290,14 @@ function updateAnalysisSize() {
   addCanvas.height = ANALYSIS_HEIGHT;
   addImage = addCtx.createImageData(ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
 
-  lightEnergy = new Float32Array(ANALYSIS_WIDTH * ANALYSIS_HEIGHT);
+  const total = ANALYSIS_WIDTH * ANALYSIS_HEIGHT;
+  lightEnergy = new Float32Array(total);
+  lightMask = new Uint8Array(total);
+  visitedMask = new Uint8Array(total);
+  queue = new Int32Array(total);
+
   referenceData = null;
+  previousData = null;
 }
 
 function resizeCanvases() {
@@ -334,14 +349,14 @@ function captureFirstFrame() {
   firstFrame = base;
 }
 
-// Referencia del fondo a resolución de análisis, para saber qué
-// píxeles son luz nueva en cada fotograma.
+// Referencia del fondo y primer fotograma de comparación.
 function captureReference() {
   if (!video.videoWidth) return;
   workCtx.drawImage(video, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
   referenceData = workCtx
     .getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT)
     .data.slice();
+  previousData = referenceData.slice();
   if (lightEnergy.length) lightEnergy.fill(0);
 }
 
@@ -407,6 +422,7 @@ async function startCamera() {
     // Al encender la cámara NO se bloquea la exposición.
     firstFrame = null;
     referenceData = null;
+    previousData = null;
 
     await setupZoom();
 
@@ -487,48 +503,147 @@ zoomControl?.addEventListener("input", async () => {
 function accumulateLight() {
   if (!referenceData || video.readyState < 2) return;
 
-  workCtx.drawImage(video, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
-  const current = workCtx.getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT).data;
+  const width = ANALYSIS_WIDTH;
+  const height = ANALYSIS_HEIGHT;
+  const total = width * height;
+
+  workCtx.drawImage(video, 0, 0, width, height);
+  const current = workCtx.getImageData(0, 0, width, height).data;
   const ref = referenceData;
-  const out = addImage.data;
-  const total = ANALYSIS_WIDTH * ANALYSIS_HEIGHT;
+  const prev = previousData || referenceData;
+
+  // 1) Cambio global de exposición: si el brillo del fondo cambia de
+  // golpe (automático de la cámara), este fotograma se descarta. Si no,
+  // toda la escena parecería "luz nueva" y se grabaría la persona.
+  let shiftSum = 0;
+  let shiftCount = 0;
+  for (let p = 0, i = 0; p < total; p += 11, i += 44) {
+    const b = Math.max(current[i], current[i + 1], current[i + 2]);
+    const pb = Math.max(prev[i], prev[i + 1], prev[i + 2]);
+    if (b < 110 && pb < 110) {
+      shiftSum += b - pb;
+      shiftCount++;
+    }
+  }
+  const globalShift = shiftCount ? shiftSum / shiftCount : 0;
+  if (Math.abs(globalShift) > 6) {
+    previousData = current.slice();
+    return;
+  }
 
   const sensitivity = Number(sensitivityControl?.value || 90);
-  const normalized =
-    (Math.min(250, Math.max(10, sensitivity)) - 10) / 240;
-
-  // Más sensibilidad = umbral más bajo
-  const deltaThreshold = 24 - normalized * 18;     // 24 -> 6
-  const brightnessFloor = 160 - normalized * 70;   // 160 -> 90
+  const normalized = (Math.min(250, Math.max(10, sensitivity)) - 10) / 240;
   const sourceOnly = (captureModeControl?.value || "source") === "source";
 
-  let changed = false;
+  // 2) Umbrales. "Solo fuente luminosa" exige brillo alto y color
+  // saturado o blanco quemado: la piel, la ropa o una pared iluminada
+  // no llegan a estos valores.
+  let brightFloor = 232 - normalized * 50;   // 232 -> 182
+  let satMin = 0.50 - normalized * 0.22;     // 0.50 -> 0.28
+  let whiteMin = 228 - normalized * 45;      // 228 -> 183
+  let deltaMin = 34 - normalized * 22;       // 34 -> 12
 
+  if (!sourceOnly) {
+    brightFloor -= 30;
+    satMin = Math.max(0.08, satMin - 0.22);
+    whiteMin -= 25;
+    deltaMin -= 6;
+  }
+
+  lightMask.fill(0);
+  visitedMask.fill(0);
+
+  // 3) Máscara de píxeles candidatos: brillantes, con aumento real
+  // respecto al fondo o al fotograma anterior, y con color de luz.
   for (let p = 0, i = 0; p < total; p++, i += 4) {
     const r = current[i];
     const g = current[i + 1];
     const b = current[i + 2];
     const brightness = Math.max(r, g, b);
+    if (brightness < brightFloor) continue;
 
-    out[i + 3] = 0;
+    const refB = Math.max(ref[i], ref[i + 1], ref[i + 2]);
+    const prevB = Math.max(prev[i], prev[i + 1], prev[i + 2]);
+    const excess = Math.max(brightness - refB, brightness - prevB);
+    if (excess < deltaMin) continue;
 
-    if (brightness < brightnessFloor) continue;
+    const minChannel = Math.min(r, g, b);
+    const saturation = brightness === 0 ? 0 : (brightness - minChannel) / brightness;
+    if (saturation < satMin && minChannel < whiteMin) continue;
 
-    const refBrightness = Math.max(ref[i], ref[i + 1], ref[i + 2]);
-    const delta = brightness - refBrightness;
-    if (delta < deltaThreshold) continue;
+    lightMask[p] = 1;
+  }
 
-    if (sourceOnly) {
-      // "Solo fuente luminosa": color saturado o blanco muy brillante.
-      // Así el cuerpo de la persona (oscuro o poco saturado) no se graba.
-      const min = Math.min(r, g, b);
-      const saturation = brightness === 0 ? 0 : (brightness - min) / brightness;
-      if (saturation < 0.22 && brightness < 225) continue;
+  // 4) Componentes conexas: la luz de un emisor es compacta. Una zona
+  // grande (persona iluminada, pared encendida, cambio de luz) se
+  // descarta entera.
+  const maxComponentArea = Math.round(total * 0.06);
+  const maxBoxX = Math.round(width * 0.75);
+  const maxBoxY = Math.round(height * 0.75);
+
+  for (let start = 0; start < total; start++) {
+    if (!lightMask[start] || visitedMask[start]) continue;
+
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visitedMask[start] = 1;
+
+    let minX = width, minY = height, maxX = 0, maxY = 0;
+
+    while (head < tail) {
+      const index = queue[head++];
+      const x = index % width;
+      const y = (index - x) / width;
+
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const xx = x + dx;
+          if (xx < 0 || xx >= width) continue;
+          const next = yy * width + xx;
+          if (lightMask[next] && !visitedMask[next]) {
+            visitedMask[next] = 1;
+            queue[tail++] = next;
+          }
+        }
+      }
     }
 
-    // Alfa proporcional a cuánto supera el umbral: bordes suaves,
-    // textura y grosor reales en lugar de un trazo uniforme.
-    const alpha = Math.min(1, 0.25 + (delta - deltaThreshold) / 70);
+    const area = tail;
+    const boxWidth = maxX - minX + 1;
+    const boxHeight = maxY - minY + 1;
+
+    if (area > maxComponentArea || boxWidth > maxBoxX || boxHeight > maxBoxY) {
+      for (let k = 0; k < tail; k++) lightMask[queue[k]] = 0;
+    }
+  }
+
+  // 5) Acumulación: se guarda el color real del píxel y se suma su luz.
+  const out = addImage.data;
+  let changed = false;
+
+  for (let p = 0, i = 0; p < total; p++, i += 4) {
+    out[i + 3] = 0;
+    if (!lightMask[p]) continue;
+
+    const r = current[i];
+    const g = current[i + 1];
+    const b = current[i + 2];
+    const brightness = Math.max(r, g, b);
+    const refB = Math.max(ref[i], ref[i + 1], ref[i + 2]);
+    const prevB = Math.max(prev[i], prev[i + 1], prev[i + 2]);
+    const excess = Math.max(brightness - refB, brightness - prevB);
+
+    // Alfa proporcional a la intensidad: bordes suaves y textura real.
+    const alpha = Math.min(1, 0.30 + excess / 110);
     if (alpha <= lightEnergy[p] + 0.02) continue;
 
     const added = alpha - lightEnergy[p];
@@ -540,6 +655,8 @@ function accumulateLight() {
     out[i + 3] = Math.round(added * 255);
     changed = true;
   }
+
+  previousData = current.slice();
 
   if (!changed) return;
 
@@ -929,3 +1046,4 @@ window.addEventListener("load", () => {
 });
 
 console.log("Iván Capi Lightpainting preparado");
+
